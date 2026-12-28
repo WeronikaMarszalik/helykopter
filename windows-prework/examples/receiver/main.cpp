@@ -18,6 +18,8 @@
 #endif
 
 static const uint16_t kCaptureBufferSize = 1024;
+static const size_t kMaxInputLength = 128;
+static const unsigned long kLedMs = 120;
 
 IRrecv irrecv(IR_RECV_PIN, kCaptureBufferSize, kTimeoutMs, true);
 decode_results results;
@@ -25,23 +27,35 @@ decode_results results;
 static std::string label = "unlabeled";
 static std::string pending;
 static unsigned counter = 1;
-static const unsigned long kLedMs = 120;
 static unsigned long ledOffAt = 0;
 static bool ledOn = false;
 
 static void readLabelInput() {
   while (Serial.available()) {
-    char c = (char)Serial.read();
+    const char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
       if (c == '\r' && Serial.peek() == '\n') continue;
       label = irfmt::sanitizeLabel(pending);
       pending.clear();
       counter = 1;
       Serial.printf("# label = %s\n", label.c_str());
-    } else if (pending.size() < 128) {
+    } else if (pending.size() < kMaxInputLength) {
       pending += c;
     }
   }
+}
+
+static void printFrame() {
+  static uint16_t durations[kCaptureBufferSize];
+  size_t length = 0;
+  // rawbuf[0] is the gap before the frame.
+  for (uint16_t i = 1; i < results.rawlen && length < kCaptureBufferSize; ++i) {
+    durations[length++] = (uint16_t)(results.rawbuf[i] * kRawTick);
+  }
+  const std::string protocol = typeToString(results.decode_type).c_str();
+  const std::string text = irfmt::formatFrame(
+      label, counter++, protocol, durations, length, results.overflow);
+  Serial.print(text.c_str());
 }
 
 void setup() {
@@ -50,21 +64,14 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(200);
   irrecv.enableIRIn();
-  Serial.printf("\n# IR dump ready: pin=%d baud=%d led=%d label=%s\n", IR_RECV_PIN,
-                SERIAL_BAUD, LED_PIN, label.c_str());
+  Serial.printf("\n# IR dump ready: pin=%d baud=%d led=%d label=%s\n",
+                IR_RECV_PIN, SERIAL_BAUD, LED_PIN, label.c_str());
 }
 
 void loop() {
   readLabelInput();
   if (irrecv.decode(&results)) {
-    static uint16_t us[kCaptureBufferSize];
-    size_t n = 0;
-    for (uint16_t i = 1; i < results.rawlen && n < kCaptureBufferSize; i++)
-      us[n++] = (uint16_t)(results.rawbuf[i] * kRawTick);
-    std::string protocol = typeToString(results.decode_type).c_str();
-    std::string out = irfmt::formatFrame(label, counter++, protocol, us, n,
-                                         results.overflow);
-    Serial.print(out.c_str());
+    printFrame();
     digitalWrite(LED_PIN, HIGH);
     ledOn = true;
     ledOffAt = millis() + kLedMs;

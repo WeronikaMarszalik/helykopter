@@ -15,8 +15,8 @@ the frame.
 
 | Log suffix | Distinct parsed frames | Complete 67-duration frames | Decoded using merged-pulse repair |
 |------------|------------------------|-----------------------------|----------------------------------|
-| `114318` | 127 | 94 | Not used for this audit |
-| `114952` | 99 | 93 | Not used for this audit |
+| `114318` | 127 | 94 | Not used |
+| `114952` | 99 | 93 | Not used |
 | `120220` | 81 | 6 | 75 |
 | `120804` | 52 | 5 | 41; another 6 did not decode |
 
@@ -67,8 +67,7 @@ reported order centre, right, left, up, down, centre at roughly full throttle.
 Other observations: C sometimes varies by one while held, and reached 0xFF
 during a pitch-stick test. A also changed between sessions and trim settings.
 These observations do not establish ADC coupling, a throttle-dependent yaw
-neutral, or a universal trim-mixing formula. Do not encode such a calibration
-rule yet.
+neutral, or a universal trim-mixing formula.
 
 ## Channel switch (`120220`)
 

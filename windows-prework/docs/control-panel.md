@@ -1,16 +1,14 @@
 # Sterowanie S107 z klawiatury
 
-Stan: 2026-11-03. Firmware `parakopter-tx-2`, USB-UART v1.
-Panel, serwer i ESP32 obsługują gaz **0–127**. Usunięto dawny limit 40/127
-i limit jednej sesji 10 s.
-Sterownik w jądrze Linuksa pozostaje osobnym etapem.
+Stan: 2026-11-03. Firmware `parakopter-tx-2`, protokół USB-UART 1.
+Zakres gazu: **0–127**. Sterownik w jądrze Linuksa jest osobnym etapem.
 
 ## Uruchomienie
 
 1. Podłącz ESP32 przez USB. Zamknij Monitor portu szeregowego Arduino.
 2. Uruchom `Uruchom-panel.cmd` w repozytorium i otwórz **http://127.0.0.1:8765/**.
-3. Wybierz port i kliknij **Połącz**. Na tym komputerze jest to **COM4**,
-   ESP32-D0WD-V3 przez CP2102. Status „Gotowy · gaz 0” pochodzi z ESP32.
+3. Wybierz port płytki (ESP32-D0WD-V3 z CP2102), np. **COM4**, i kliknij
+   **Połącz**. Status „Gotowy · gaz 0” pochodzi z ESP32.
 4. Wyłącz fabryczny pilot, skieruj diody na helikopter. Zaznacz
    **Włącz sterowanie** i przytrzymaj **Spację**.
 5. Trzymając Spację, zwiększaj gaz klawiszem **W** i steruj strzałkami.
@@ -45,8 +43,8 @@ nie rozpoczynają sterowania; Esc zawsze uruchamia STOP.
   W ustawieniach można osobno odwrócić lewo/prawo i przód/tył.
 - Kanał i odwrócenie osi zmienia się po STOP. Domyślnie bit 1, zgodny
   z ramką wzorcową. Fizyczne przypisanie bitów do A/B nie jest potwierdzone.
-- Trymer początkowo 81 pochodzi z ramki wzorcowej. Nie dodano zgadywanego
-  wzoru mieszania trymera ani kompensacji skrętu zależnej od gazu.
+- Początkowa wartość trymera, 81, pochodzi z ramki wzorcowej. Panel nie miesza
+  trymera ze skrętem i nie kompensuje skrętu zależnie od gazu.
 
 ## STOP i utrata połączenia
 
@@ -78,11 +76,11 @@ helikopterze i fabrycznym pilocie. Wzorzec `3F 3F 80 51` pochodzi z
 kompletnej ramki #263, linia 46 w `logs/device-monitor-261029-114318.log`.
 TX potwierdza wykonanie przebiegu przez ESP32, a nie odbiór przez helikopter.
 Z podłączonym odbiornikiem celem jest 10 kolejnych kompletnych ramek wzorcowych;
-odczyty z błędem lub przepełnieniem nie są „naprawiane”.
+odczyt z błędem lub przepełnieniem przerywa serię.
 
 Aktualny nadajnik: GPIO4 → 1 kΩ → baza BC547B; emiter → GND;
 47 kΩ baza–GND; osobny rezystor każdej diody z 3V3, katody do kolektora.
-Ostatnio przyjęto 180 Ω dla IR1 i IR2 ze starego pilota oraz 220 Ω dla IR3.
+Rezystory: 180 Ω dla IR1 i IR2 ze starego pilota, 220 Ω dla IR3.
 Pomiar około 2,2 V na rezystorach 220 Ω wykonano wcześniej ze zwartym
 kolektorem do GND: około 10 mA na gałąź. To nie pomiar prądu przy nadawaniu.
 Mostek diagnostyczny c20–c22 musi być usunięty przed sterowaniem.
@@ -113,20 +111,15 @@ i świeżej telemetrii. Dla ARM wymaga `controls_enabled: true` i identyfikatora
 właściciela sesji. Host/Origin ograniczono do 127.0.0.1; żądania POST wymagają
 losowego tokenu. Nie publikować serwera w sieci.
 
-## Weryfikacja wersji 2
+## Testy i kompilacja
 
-- C++: pełny gaz 127 na polu siedmiobitowym, odrzucenie 128, sterowanie przez
-  60 s bez dawnego limitu, watchdog, STOP, kanał, duplikaty i przepełnienie zegara.
-- Python: 9 testów serwera, w tym 127, błędny zakres, właściciel sesji,
-  timeout i odrzucenie obcego Origin. Używają atrapy portu szeregowego.
-- Node: logika klawiatury i app.js z atrapą DOM/HTTP. Sprawdzono dojście do
-  127, powrót do 0, utrzymanie gazu, centrowanie osi, odwrócenie kierunku,
-  sterowanie dłuższe niż 10 s, STOP po Spacji/Esc/blur/ukryciu/rozłączeniu
-  i puszczenie Spacji przed zakończeniem ARM. Test nie łączy się z urządzeniem.
-- Kompilacja Arduino ESP32 3.3.11: 286487 B programu, 23272 B RAM.
-  Wgranie na COM4 zakończone weryfikacją sumy kontrolnej.
-- Kontrola w przeglądarce: suwak 127/127, powrót do 0, COM4 połączone,
-  firmware bezczynne, TX=0. Nie wykonano próby z włączonymi silnikami.
+- `test/controller_native.cpp`: kodowanie ramek, zakresy, watchdog, STOP,
+  blokada kanału, duplikaty i przepełnienie zegara.
+- `test/test_control_panel.py`: serwer z atrapą portu szeregowego.
+- `test/keyboard.cjs`: klawiatura i `ui/app.js` z atrapą DOM i serwera.
+
+Testy nie łączą się z urządzeniem. Nie wykonano próby z włączonymi silnikami.
+Firmware kompiluje się z pakietem Arduino ESP32 3.3.11.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s test -p test_control_panel.py -v

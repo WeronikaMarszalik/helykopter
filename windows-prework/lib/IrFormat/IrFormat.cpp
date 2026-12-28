@@ -4,13 +4,15 @@
 
 namespace irfmt {
 
+static constexpr size_t kMaxLabelLength = 32;
+
 std::string sanitizeLabel(const std::string& raw) {
   std::string out;
   for (char c : raw) {
-    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-';
-    if (ok) out += c;
-    if (out.size() == 32) break;
+    const bool allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                         (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (allowed) out += c;
+    if (out.size() == kMaxLabelLength) break;
   }
   return out.empty() ? "unlabeled" : out;
 }
@@ -18,8 +20,8 @@ std::string sanitizeLabel(const std::string& raw) {
 std::string formatRawData(const uint16_t* data, size_t length) {
   std::ostringstream os;
   os << "uint16_t rawData[" << length << "] = {";
-  for (size_t i = 0; i < length; i++) {
-    if (i) os << ", ";
+  for (size_t i = 0; i < length; ++i) {
+    if (i > 0) os << ", ";
     os << data[i];
   }
   os << "};";
