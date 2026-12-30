@@ -10,6 +10,7 @@
 #include <linux/sched/signal.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/random.h>
 
 #define HELI_MAX 127 // message max val we send
 
@@ -24,6 +25,17 @@ static struct usb_device *heli_udev;  // the connected board, NULL if there is n
 static DEFINE_MUTEX(heli_lock);       // take this before using heli_udev, so we don't clash on I/O
 static DEFINE_MUTEX(heli_read_lock);  // same, but for reading, so a waiting read never blocks a STOP
 static int heli_users;  // how many programs have the device open, protected by heli_lock
+
+// the current session with the ESP32, all protected by heli_lock
+static u32 heli_session;         // its number, 0 if there is none
+static u32 heli_sequence;        // number of the last SET
+static unsigned long heli_last;  // when we sent the last SET
+static unsigned long heli_ready; // when a new session may start
+
+#define HELI_SILENCE_MS 400   // the ESP32 gives up after 500 ms without a SET
+#define HELI_REST_MS    1000  // how long the ESP32 may need to finish stopping
+#define HELI_TRIM       81    // same defaults as in the firmware
+#define HELI_CHANNEL    1
 
 #define HELI_PACKET 64  // the most the USB chip sends at once
 
@@ -85,7 +97,11 @@ static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id
         err = heli_chip_setup(udev);  // plugged back in while a program still has it open
     else
         err = heli_chip_off(udev); // heli_open will turn it on
-    if (!err) { heli_udev = udev; } // remember it for heli_send
+    if (!err) {
+        heli_udev = udev;  // remember it for heli_send
+        heli_session = 0;  // a new board knows nothing about old sessions
+        heli_ready = jiffies;
+    }
     mutex_unlock(&heli_lock);
     mutex_unlock(&heli_read_lock);
 
@@ -121,14 +137,52 @@ static int heli_send(const char *text) {
     if (!buf)
         return -ENOMEM;
 
-    mutex_lock(&heli_lock);
     if (heli_udev)
         err = usb_bulk_msg(heli_udev, usb_sndbulkpipe(heli_udev, 1), buf, len, &sent, 1000);
     else
         err = -ENODEV;  // not plugged in
-    mutex_unlock(&heli_lock);
 
     kfree(buf);  // the kernel won't free it for us
+    return err;
+}
+
+// stop the helicopter and end the session, take heli_lock first
+static int heli_stop(void) {
+    if (heli_session)
+        heli_ready = jiffies + msecs_to_jiffies(HELI_REST_MS);
+    heli_session = 0;
+    return heli_send("STOP\n");
+}
+
+// send new controls, and start a session if there is none, take heli_lock first
+static int heli_set(u8 throttle, u8 yaw, u8 pitch) {
+    char text[80];
+    int len = 0;
+    int err;
+
+    // the program was silent for too long, so it has to start again
+    if (heli_session && time_after(jiffies, heli_last + msecs_to_jiffies(HELI_SILENCE_MS)))
+        heli_stop();
+
+    if (!heli_session) {
+        if (throttle)
+            return -EPERM;  // always start with throttle 0
+        if (time_before(jiffies, heli_ready))
+            return -EBUSY;  // still stopping, try again in a moment
+        heli_session = get_random_u32_inclusive(1, 2147483647);
+        heli_sequence = 0;
+        len = scnprintf(text, sizeof(text), "ARM %u\n", heli_session);
+        pr_info("helykopter: new session\n");
+    }
+
+    heli_sequence++;
+    heli_last = jiffies;
+    scnprintf(text + len, sizeof(text) - len, "SET %u %u %u %u %u %u %u\n",
+              heli_session, heli_sequence, throttle, yaw, pitch, HELI_TRIM, HELI_CHANNEL);
+
+    err = heli_send(text);
+    if (err)
+        heli_stop();
     return err;
 }
 
@@ -156,7 +210,7 @@ static int heli_command(char *cmd){
 
     if (!strcmp(verb, "STOP") && !rest) {
         pr_info("helykopter: STOP\n");
-        return heli_send("STOP\n");
+        return heli_stop();
     }
 
     if (!strcmp(verb, "SET")) {
@@ -169,9 +223,7 @@ static int heli_command(char *cmd){
             return err;
         if (rest)
             return -EINVAL;  // too many values
-        pr_info("helykopter: SET throttle=%u yaw=%u pitch=%u\n",
-                throttle, yaw, pitch);
-        return 0;
+        return heli_set(throttle, yaw, pitch);
     }
 
     return -EINVAL;  // unknown command
@@ -190,12 +242,11 @@ static ssize_t heli_write(struct file *file, const char __user *ubuf, size_t len
         return -EFAULT;
     cmd[len] = '\0'; // end this string 
 
+    mutex_lock(&heli_lock);
     err = heli_command(strim(cmd));  // strim removes echo's newline
+    mutex_unlock(&heli_lock);
     if (err)
         return err;
-
-    // give some feedback
-    pr_info("helykopter: got: %s\n", cmd);
     return len;
 }
 
@@ -253,12 +304,12 @@ static int heli_open(struct inode *inode, struct file *file) {
 
 // heli_release called when a program closes /dev/helykopter (or crashes :>o)
 static int heli_release(struct inode *inode, struct file *file) {
+    mutex_lock(&heli_lock);
     if (file->f_mode & FMODE_WRITE) {  // it could send commands, so make it safe
         pr_info("helykopter: closed, sending STOP\n");
-        heli_send("STOP\n");
+        heli_stop();
     }
 
-    mutex_lock(&heli_lock);
     heli_users--;
     if (heli_users == 0 && heli_udev) {
         msleep(20);  // let the STOP leave the chip 1st
