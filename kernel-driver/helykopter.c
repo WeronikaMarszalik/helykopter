@@ -7,6 +7,7 @@
 #include <linux/usb.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/sched/signal.h>
 
 #define HELI_MAX 127 // message max val we send
 
@@ -19,6 +20,9 @@ MODULE_DEVICE_TABLE(usb, heli_ids);
 
 static struct usb_device *heli_udev;  // the connected board, NULL if there is none
 static DEFINE_MUTEX(heli_lock);       // take this before using heli_udev, so we don't clash on I/O
+static DEFINE_MUTEX(heli_read_lock);  // same, but for reading, so a waiting read never blocks a STOP
+
+#define HELI_PACKET 64  // the most the USB chip sends at once
 
 // settings the USB chip understands (ctrl+c; ctr+v from cp210x.c)
 #define CP210X_ENABLE    0x00
@@ -48,6 +52,7 @@ static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id
     struct usb_device *udev = interface_to_usbdev(intf);
     int err;
 
+    mutex_lock(&heli_read_lock);
     mutex_lock(&heli_lock);
     if (heli_udev)
         err = -EBUSY;  // we only support one board, so mark it
@@ -56,6 +61,7 @@ static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id
     if (!err)
         heli_udev = udev;  // remember it for heli_send
     mutex_unlock(&heli_lock);
+    mutex_unlock(&heli_read_lock);
 
     if (err)
         pr_err("helykopter: could not set up the board: %d\n", err);
@@ -65,9 +71,11 @@ static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id
 }
 
 static void heli_disconnect(struct usb_interface *intf) { 
+    mutex_lock(&heli_read_lock);
     mutex_lock(&heli_lock);
     heli_udev = NULL;
     mutex_unlock(&heli_lock);
+    mutex_unlock(&heli_read_lock); 
     pr_info("helykopter: ESP32 disconnected\n"); 
 }
 
@@ -165,10 +173,44 @@ static ssize_t heli_write(struct file *file, const char __user *ubuf, size_t len
     return len;
 }
 
+// heli_read called when a program reads from /dev/helykopter
+static ssize_t heli_read(struct file *file, char __user *ubuf, size_t len, loff_t *off) {
+    int got = 0;
+    int err;
+    char *buf;
+
+    if (len < HELI_PACKET)
+        return -EINVAL;  // the program must have room for a whole packet
+
+    buf = kmalloc(HELI_PACKET, GFP_KERNEL);
+    if (!buf)
+        return -ENOMEM;
+
+    if (mutex_lock_interruptible(&heli_read_lock)) {
+        kfree(buf);
+        return -ERESTARTSYS;
+    }
+    do {
+        if (signal_pending(current))
+            err = -ERESTARTSYS;  // ctrl+c, we stop
+        else if (!heli_udev)
+            err = -ENODEV;       // not plugged in
+        else
+            err = usb_bulk_msg(heli_udev, usb_rcvbulkpipe(heli_udev, 1), buf, HELI_PACKET, &got, 500);
+    } while (err == -ETIMEDOUT || (!err && got == 0));  // nothing yet, lets keep waiting
+    mutex_unlock(&heli_read_lock);
+
+    if (!err && copy_to_user(ubuf, buf, got))
+        err = -EFAULT;
+    kfree(buf);
+    return err ? err : got;
+}
+
 // define what operations we have
 static const struct file_operations heli_fops = {
     .owner = THIS_MODULE,
     .write = heli_write, // for a write we call thisss
+    .read = heli_read,   // for a read we call thisss
 };
 
 // device registration form
