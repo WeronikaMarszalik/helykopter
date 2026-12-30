@@ -5,8 +5,10 @@
 #include <linux/kstrtox.h>
 #include <linux/string.h>
 #include <linux/usb.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 
-#define HELI_MAX 127 // message max length we send
+#define HELI_MAX 127 // message max val we send
 
 // which USB devices are ours
 static const struct usb_device_id heli_ids[] = {
@@ -15,14 +17,59 @@ static const struct usb_device_id heli_ids[] = {
 };
 MODULE_DEVICE_TABLE(usb, heli_ids);
 
+static struct usb_device *heli_udev;  // the connected board, NULL if there is none
+static DEFINE_MUTEX(heli_lock);       // take this before using heli_udev, so we don't clash on I/O
+
+// settings the USB chip understands (ctrl+c; ctr+v from cp210x.c)
+#define CP210X_ENABLE    0x00
+#define CP210X_LINE      0x03
+#define CP210X_PINS      0x07
+#define CP210X_BAUDRATE  0x1e
+
+// change one setting of the USB chip -
+static int heli_chip_set(struct usb_device *udev, u8 setting, u16 value, const void *data, u16 size) {
+    return usb_control_msg_send(udev, 0, setting, USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_INTERFACE, value, 0, data, size, 1000, GFP_KERNEL);
+}
+
+// turn on the serial port: 115200 baud, 8 data bits, no parity, 1 stop bit
+static int heli_chip_setup(struct usb_device *udev) { //oof
+    __le32 baud = cpu_to_le32(115200);
+    int err;
+
+    err = heli_chip_set(udev, CP210X_ENABLE, 1, NULL, 0);
+    if (!err) { err = heli_chip_set(udev, CP210X_LINE, 0x0800, NULL, 0); }
+    if (!err) { err = heli_chip_set(udev, CP210X_BAUDRATE, 0, &baud, sizeof(baud)); }
+    if (!err) { err = heli_chip_set(udev, CP210X_PINS, 0x0300, NULL, 0); } // DTR and RTS off, they can reset the ESP32 
+    return err;
+}
 
 // better check connection to the esp32
 static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id) {
-    pr_info("helykopter: ESP32 connected\n");
-    return 0;  // 0 means we take it!
+    struct usb_device *udev = interface_to_usbdev(intf);
+    int err;
+
+    mutex_lock(&heli_lock);
+    if (heli_udev)
+        err = -EBUSY;  // we only support one board, so mark it
+    else
+        err = heli_chip_setup(udev);
+    if (!err)
+        heli_udev = udev;  // remember it for heli_send
+    mutex_unlock(&heli_lock);
+
+    if (err)
+        pr_err("helykopter: could not set up the board: %d\n", err);
+    else
+        pr_info("helykopter: ESP32 connected\n");
+    return err;  // 0 means we take it!
 }
 
-static void heli_disconnect(struct usb_interface *intf) { pr_info("helykopter: ESP32 disconnected\n"); }
+static void heli_disconnect(struct usb_interface *intf) { 
+    mutex_lock(&heli_lock);
+    heli_udev = NULL;
+    mutex_unlock(&heli_lock);
+    pr_info("helykopter: ESP32 disconnected\n"); 
+}
 
 static struct usb_driver heli_usb = {
     .name = "helykopter",
@@ -30,6 +77,26 @@ static struct usb_driver heli_usb = {
     .probe = heli_probe,
     .disconnect = heli_disconnect,
 };
+
+// send text to the ESP32 (yupiiii!!!)
+static int heli_send(const char *text) {
+    int len = strlen(text);
+    int sent, err;
+    char *buf = kmemdup(text, len, GFP_KERNEL);  // USB needs memory from kmalloc
+
+    if (!buf)
+        return -ENOMEM;
+
+    mutex_lock(&heli_lock);
+    if (heli_udev)
+        err = usb_bulk_msg(heli_udev, usb_sndbulkpipe(heli_udev, 1), buf, len, &sent, 1000);
+    else
+        err = -ENODEV;  // not plugged in
+    mutex_unlock(&heli_lock);
+
+    kfree(buf);  // the kernel won't free it for us
+    return err;
+}
 
 // take the next word and turn it into a number 0-127 - for sending it later
 static int heli_parse_value(char **rest, u8 *out){
@@ -55,7 +122,7 @@ static int heli_command(char *cmd){
 
     if (!strcmp(verb, "STOP") && !rest) {
         pr_info("helykopter: STOP\n");
-        return 0;
+        return heli_send("STOP\n");
     }
 
     if (!strcmp(verb, "SET")) {
@@ -111,7 +178,7 @@ static struct miscdevice heli_dev = {
     .fops = &heli_fops,
 };
 
-// init means register the device and exit means register
+// init means register the device and exit means unregister
 // we need to register both the misc driver we have and the usb driver
 static int __init heli_init(void)  { 
     int err = misc_register(&heli_dev);
