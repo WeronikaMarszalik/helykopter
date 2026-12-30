@@ -6,6 +6,15 @@ dist/
 tmp/
 .tmp/
 
+# Kernel module build output
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+
 # Python
 .venv/
 venv/
