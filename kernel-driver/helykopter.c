@@ -8,6 +8,8 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/sched/signal.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
 
 #define HELI_MAX 127 // message max val we send
 
@@ -21,6 +23,7 @@ MODULE_DEVICE_TABLE(usb, heli_ids);
 static struct usb_device *heli_udev;  // the connected board, NULL if there is none
 static DEFINE_MUTEX(heli_lock);       // take this before using heli_udev, so we don't clash on I/O
 static DEFINE_MUTEX(heli_read_lock);  // same, but for reading, so a waiting read never blocks a STOP
+static int heli_users;  // how many programs have the device open, protected by heli_lock
 
 #define HELI_PACKET 64  // the most the USB chip sends at once
 
@@ -29,6 +32,7 @@ static DEFINE_MUTEX(heli_read_lock);  // same, but for reading, so a waiting rea
 #define CP210X_LINE      0x03
 #define CP210X_PINS      0x07
 #define CP210X_BAUDRATE  0x1e
+#define CP210X_PURGE     0x12
 
 // change one setting of the USB chip -
 static int heli_chip_set(struct usb_device *udev, u8 setting, u16 value, const void *data, u16 size) {
@@ -47,6 +51,27 @@ static int heli_chip_setup(struct usb_device *udev) { //oof
     return err;
 }
 
+// turn the serial port off, so messages don't stack up
+static int heli_chip_off(struct usb_device *udev) {
+    heli_chip_set(udev, CP210X_PURGE, 0x000f, NULL, 0);  // empty the chip's own buffers
+    return heli_chip_set(udev, CP210X_ENABLE, 0, NULL, 0);
+}
+
+// throw away old messages 
+static int heli_drain(struct usb_device *udev) {
+    unsigned long end = jiffies + 2 * HZ;  // don't do this for longer than 2 seconds
+    int got, err;
+    char *buf = kmalloc(HELI_PACKET, GFP_KERNEL);
+
+    if (!buf)
+        return -ENOMEM;
+    do {
+        err = usb_bulk_msg(udev, usb_rcvbulkpipe(udev, 1), buf, HELI_PACKET, &got, 50);
+    } while (!err && time_before(jiffies, end));
+    kfree(buf);
+    return err == -ETIMEDOUT ? 0 : err;  // a timeout means nothing is left, which is what we wantttt
+}
+
 // better check connection to the esp32
 static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id) {
     struct usb_device *udev = interface_to_usbdev(intf);
@@ -56,10 +81,11 @@ static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id
     mutex_lock(&heli_lock);
     if (heli_udev)
         err = -EBUSY;  // we only support one board, so mark it
+    else if (heli_users)
+        err = heli_chip_setup(udev);  // plugged back in while a program still has it open
     else
-        err = heli_chip_setup(udev);
-    if (!err)
-        heli_udev = udev;  // remember it for heli_send
+        err = heli_chip_off(udev); // heli_open will turn it on
+    if (!err) { heli_udev = udev; } // remember it for heli_send
     mutex_unlock(&heli_lock);
     mutex_unlock(&heli_read_lock);
 
@@ -206,11 +232,49 @@ static ssize_t heli_read(struct file *file, char __user *ubuf, size_t len, loff_
     return err ? err : got;
 }
 
+
+// heli_open called when a program opens /dev/helykopter
+static int heli_open(struct inode *inode, struct file *file) {
+    int err = 0;
+
+    mutex_lock(&heli_lock);
+    if (!heli_udev)
+        err = -ENODEV;  // not plugged in
+    else if (heli_users == 0) {
+        err = heli_drain(heli_udev);
+        if (!err)
+            err = heli_chip_setup(heli_udev);
+    }
+    if (!err)
+        heli_users++;
+    mutex_unlock(&heli_lock);
+    return err;
+}
+
+// heli_release called when a program closes /dev/helykopter (or crashes :>o)
+static int heli_release(struct inode *inode, struct file *file) {
+    if (file->f_mode & FMODE_WRITE) {  // it could send commands, so make it safe
+        pr_info("helykopter: closed, sending STOP\n");
+        heli_send("STOP\n");
+    }
+
+    mutex_lock(&heli_lock);
+    heli_users--;
+    if (heli_users == 0 && heli_udev) {
+        msleep(20);  // let the STOP leave the chip 1st
+        heli_chip_off(heli_udev);
+    }
+    mutex_unlock(&heli_lock);
+    return 0;
+}
+
 // define what operations we have
 static const struct file_operations heli_fops = {
     .owner = THIS_MODULE,
-    .write = heli_write, // for a write we call thisss
-    .read = heli_read,   // for a read we call thisss
+    .write = heli_write,        // for a write we call thisss
+    .read = heli_read,          // for a read we call thisss
+    .open = heli_open,          // for a close we call thiss
+    .release = heli_release,    // for a close we call thiss
 };
 
 // device registration form
