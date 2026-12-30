@@ -1,0 +1,2 @@
+# Lets members of the dialout group use /dev/helykopter without sudo.
+SUBSYSTEM=="misc", KERNEL=="helykopter", GROUP="dialout", MODE="0660"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 #include <linux/module.h>
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
@@ -29,12 +30,13 @@ static int heli_users;  // how many programs have the device open, protected by 
 // the current session with the ESP32, all protected by heli_lock
 static u32 heli_session;         // its number, 0 if there is none
 static u32 heli_sequence;        // number of the last SET
+static u8 heli_channel;          // its channel, can't change until the next session
 static unsigned long heli_last;  // when we sent the last SET
 static unsigned long heli_ready; // when a new session may start
 
 #define HELI_SILENCE_MS 400   // the ESP32 gives up after 500 ms without a SET
 #define HELI_REST_MS    1000  // how long the ESP32 may need to finish stopping
-#define HELI_TRIM       81    // same defaults as in the firmware
+#define HELI_TRIM       81    // used when a program doesn't send them, same as in the firmware
 #define HELI_CHANNEL    1
 
 #define HELI_PACKET 64  // the most the USB chip sends at once
@@ -100,7 +102,7 @@ static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id
     if (!err) {
         heli_udev = udev;  // remember it for heli_send
         heli_session = 0;  // a new board knows nothing about old sessions
-        heli_ready = jiffies;
+        heli_ready = jiffies + msecs_to_jiffies(HELI_REST_MS);  // the ESP32 may still be starting
     }
     mutex_unlock(&heli_lock);
     mutex_unlock(&heli_read_lock);
@@ -154,23 +156,35 @@ static int heli_stop(void) {
     return heli_send("STOP\n");
 }
 
+// everything one SET controls
+struct heli_controls {
+    u8 throttle, yaw, pitch, trim, channel;
+};
+
 // send new controls, and start a session if there is none, take heli_lock first
-static int heli_set(u8 throttle, u8 yaw, u8 pitch) {
+static int heli_set(const struct heli_controls *c) {
     char text[80];
     int len = 0;
     int err;
+
+    if (!heli_udev)
+        return -ENODEV;  // not plugged in
 
     // the program was silent for too long, so it has to start again
     if (heli_session && time_after(jiffies, heli_last + msecs_to_jiffies(HELI_SILENCE_MS)))
         heli_stop();
 
+    if (heli_session && c->channel != heli_channel)
+        return -EPERM;  // the ESP32 doesn't allow this in the middle of a session, STOP first
+
     if (!heli_session) {
-        if (throttle)
+        if (c->throttle)
             return -EPERM;  // always start with throttle 0
         if (time_before(jiffies, heli_ready))
             return -EBUSY;  // still stopping, try again in a moment
         heli_session = get_random_u32_inclusive(1, 2147483647);
         heli_sequence = 0;
+        heli_channel = c->channel;
         len = scnprintf(text, sizeof(text), "ARM %u\n", heli_session);
         pr_info("helykopter: new session\n");
     }
@@ -178,7 +192,7 @@ static int heli_set(u8 throttle, u8 yaw, u8 pitch) {
     heli_sequence++;
     heli_last = jiffies;
     scnprintf(text + len, sizeof(text) - len, "SET %u %u %u %u %u %u %u\n",
-              heli_session, heli_sequence, throttle, yaw, pitch, HELI_TRIM, HELI_CHANNEL);
+              heli_session, heli_sequence, c->throttle, c->yaw, c->pitch, c->trim, c->channel);
 
     err = heli_send(text);
     if (err)
@@ -186,8 +200,8 @@ static int heli_set(u8 throttle, u8 yaw, u8 pitch) {
     return err;
 }
 
-// take the next word and turn it into a number 0-127 - for sending it later
-static int heli_parse_value(char **rest, u8 *out){
+// take the next word and turn it into a number from 0 to max
+static int heli_parse_value(char **rest, u8 max, u8 *out){
     char *word = strsep(rest, " ");
     int err;
 
@@ -196,7 +210,7 @@ static int heli_parse_value(char **rest, u8 *out){
     err = kstrtou8(word, 10, out);
     if (err)
         return err;      // not a number, or above 255
-    if (*out > HELI_MAX)
+    if (*out > max)
         return -ERANGE;
     return 0;
 }
@@ -205,7 +219,7 @@ static int heli_parse_value(char **rest, u8 *out){
 static int heli_command(char *cmd){
     char *rest = cmd;
     char *verb = strsep(&rest, " ");
-    u8 throttle, yaw, pitch;
+    struct heli_controls c = { .trim = HELI_TRIM, .channel = HELI_CHANNEL };
     int err;
 
     if (!strcmp(verb, "STOP") && !rest) {
@@ -214,16 +228,21 @@ static int heli_command(char *cmd){
     }
 
     if (!strcmp(verb, "SET")) {
-        err = heli_parse_value(&rest, &throttle);
+        err = heli_parse_value(&rest, HELI_MAX, &c.throttle);
         if (!err)
-            err = heli_parse_value(&rest, &yaw);
+            err = heli_parse_value(&rest, HELI_MAX, &c.yaw);
         if (!err)
-            err = heli_parse_value(&rest, &pitch);
+            err = heli_parse_value(&rest, HELI_MAX, &c.pitch);
+        if (!err && rest) {  // trim and channel are optional, but only together
+            err = heli_parse_value(&rest, HELI_MAX, &c.trim);
+            if (!err)
+                err = heli_parse_value(&rest, 1, &c.channel);
+        }
         if (err)
             return err;
         if (rest)
             return -EINVAL;  // too many values
-        return heli_set(throttle, yaw, pitch);
+        return heli_set(&c);
     }
 
     return -EINVAL;  // unknown command
@@ -324,7 +343,7 @@ static const struct file_operations heli_fops = {
     .owner = THIS_MODULE,
     .write = heli_write,        // for a write we call thisss
     .read = heli_read,          // for a read we call thisss
-    .open = heli_open,          // for a close we call thiss
+    .open = heli_open,          // for an open we call thiss
     .release = heli_release,    // for a close we call thiss
 };
 
@@ -359,3 +378,5 @@ module_exit(heli_exit);   // run exit on rmmod
 
 //put a license, because why not 
 MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Emwook");
+MODULE_DESCRIPTION("Controls a Syma S107 helicopter through an ESP32 IR transmitter");
