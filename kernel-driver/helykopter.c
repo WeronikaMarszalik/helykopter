@@ -4,8 +4,32 @@
 #include <linux/uaccess.h>
 #include <linux/kstrtox.h>
 #include <linux/string.h>
+#include <linux/usb.h>
 
 #define HELI_MAX 127 // message max length we send
+
+// which USB devices are ours
+static const struct usb_device_id heli_ids[] = {
+    { USB_DEVICE(0x10c4, 0xea60) }, //found with lsusb :]
+    { }  // empty entry = end of the list
+};
+MODULE_DEVICE_TABLE(usb, heli_ids);
+
+
+// better check connection to the esp32
+static int heli_probe(struct usb_interface *intf, const struct usb_device_id *id) {
+    pr_info("helykopter: ESP32 connected\n");
+    return 0;  // 0 means we take it!
+}
+
+static void heli_disconnect(struct usb_interface *intf) { pr_info("helykopter: ESP32 disconnected\n"); }
+
+static struct usb_driver heli_usb = {
+    .name = "helykopter",
+    .id_table = heli_ids,
+    .probe = heli_probe,
+    .disconnect = heli_disconnect,
+};
 
 // take the next word and turn it into a number 0-127 - for sending it later
 static int heli_parse_value(char **rest, u8 *out){
@@ -88,8 +112,23 @@ static struct miscdevice heli_dev = {
 };
 
 // init means register the device and exit means register
-static int __init heli_init(void)  { return misc_register(&heli_dev); }
-static void __exit heli_exit(void) { misc_deregister(&heli_dev); }
+// we need to register both the misc driver we have and the usb driver
+static int __init heli_init(void)  { 
+    int err = misc_register(&heli_dev);
+    if (err){
+        return err;
+    }
+    err = usb_register( &heli_usb);
+    if (err){ // undo first step if this one fails
+        misc_deregister(&heli_dev);
+    }
+    return err;
+}
+
+static void __exit heli_exit(void) {
+    usb_deregister(&heli_usb);
+    misc_deregister(&heli_dev);
+}
 
 module_init(heli_init);   // run init on insmod
 module_exit(heli_exit);   // run exit on rmmod
