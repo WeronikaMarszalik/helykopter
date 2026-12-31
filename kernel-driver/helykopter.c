@@ -36,6 +36,7 @@ static unsigned long heli_ready; // when a new session may start
 
 #define HELI_SILENCE_MS 400   // the ESP32 gives up after 500 ms without a SET
 #define HELI_REST_MS    1000  // how long the ESP32 may need to finish stopping
+#define HELI_TEST_MS    2500  // the IR test takes 2 seconds
 #define HELI_TRIM       81    // used when a program doesn't send them, same as in the firmware
 #define HELI_CHANNEL    1
 
@@ -156,6 +157,14 @@ static int heli_stop(void) {
     return heli_send("STOP\n");
 }
 
+// run the firmware's IR test, 2 seconds with throttle 0, take heli_lock first
+static int heli_test(void) {
+    if (heli_session || time_before(jiffies, heli_ready))
+        return -EBUSY;  // only when nothing else is going on
+    heli_ready = jiffies + msecs_to_jiffies(HELI_TEST_MS);
+    return heli_send("TEST\n");
+}
+
 // everything one SET controls
 struct heli_controls {
     u8 throttle, yaw, pitch, trim, channel;
@@ -226,6 +235,9 @@ static int heli_command(char *cmd){
         pr_info("helykopter: STOP\n");
         return heli_stop();
     }
+
+    if (!strcmp(verb, "TEST") && !rest)
+        return heli_test();
 
     if (!strcmp(verb, "SET")) {
         err = heli_parse_value(&rest, HELI_MAX, &c.throttle);
@@ -378,5 +390,5 @@ module_exit(heli_exit);   // run exit on rmmod
 
 //put a license, because why not 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Emwook");
-MODULE_DESCRIPTION("Controls a Syma S107 helicopter through an ESP32 IR transmitter");
+MODULE_AUTHOR("E. Lukasiuk & W. Marszalik");
+MODULE_DESCRIPTION("Controls a S107 helicopter through an ESP32 IR transmitter");

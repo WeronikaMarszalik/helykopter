@@ -59,12 +59,12 @@ async function begin(source){
   }catch(e){if(thisEpoch===epoch){await stop(false);message(e.message,true);}}
   finally{if(thisEpoch===epoch)starting=false;}
 }
-async function refreshPorts(){const res=await fetch('/api/config');if(!res.ok)throw Error('Panel nie odpowiada.');const data=await res.json();csrf=data.token;const old=$('port').value;$('port').replaceChildren();for(const p of data.ports.filter(p=>p.usb)){const option=document.createElement('option');option.value=p.port;option.textContent=p.port+' · '+p.name;$('port').append(option);}if(old&&[...$('port').options].some(p=>p.value===old))$('port').value=old;}
+async function loadConfig(){const res=await fetch('/api/config');if(!res.ok)throw Error('Panel nie odpowiada.');csrf=(await res.json()).token;}
 async function poll(){
   if(polling)return;polling=true;
   try{
     const res=await fetch('/api/state',{signal:AbortSignal.timeout(1000)});if(!res.ok)throw Error('Błąd panelu.');latest=await res.json();const d=latest.device;
-    $('connection').textContent=latest.connected?'● '+latest.port+' · połączono':'Rozłączony';$('connection').classList.toggle('online',latest.connected);
+    $('connection').textContent=latest.connected?'● '+latest.path+' · połączono':'Rozłączony';$('connection').classList.toggle('online',latest.connected);
     $('mode').textContent=latest.connected?(modes[d.mode]||d.mode):'Brak połączenia';
     $('actualThrottle').textContent=latest.connected?(d.throttle??0):'—';
     const receiver=$('receiverEnabled').checked;
@@ -88,8 +88,7 @@ async function poll(){
 for(const id of ['throttle','yaw','pitch','trim','strength'])$(id).addEventListener('input',()=>updateValue(id));
 for(const id of ['heliOff','controlsEnabled'])$(id).addEventListener('change',()=>{if((held||starting)&&!$('controlsEnabled').checked)stop();updateEnabled();if(id==='controlsEnabled'&&$('controlsEnabled').checked)$('hold').focus({preventScroll:true});});
 $('stop').addEventListener('click',()=>stop());$('neutral').addEventListener('click',()=>stop());
-$('refresh').addEventListener('click',()=>refreshPorts().catch(e=>message(e.message,true)));
-$('connect').addEventListener('click',async()=>{try{message('Łączę z ESP32…');await api('connect',{port:$('port').value});message('Połączono. Zaznacz „Włącz sterowanie”, potem przytrzymaj Spację.');await poll();}catch(e){message(e.message,true);}});
+$('connect').addEventListener('click',async()=>{try{message('Łączę z ESP32…');await api('connect');message('Połączono. Zaznacz „Włącz sterowanie”, potem przytrzymaj Spację.');await poll();}catch(e){message(e.message,true);}});
 $('disconnect').addEventListener('click',async()=>{$('controlsEnabled').checked=false;await stop(false);try{await api('disconnect');message('Rozłączono ESP32.');await poll();}catch(e){message(e.message,true);}});
 $('test').addEventListener('click',async()=>{benchPendingUntil=Date.now()+3000;testInProgress=true;updateEnabled();try{await api('test',{helicopter_off:$('heliOff').checked});message('Test IR: gaz 0 przez 2 sekundy.');}catch(e){benchPendingUntil=0;testInProgress=false;message(e.message,true);}updateEnabled();});
 $('hold').addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();if(!$('hold').disabled&&!held&&!starting){$('hold').setPointerCapture(e.pointerId);begin('pointer');}});
@@ -115,4 +114,4 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)leavePage()
 window.addEventListener('pagehide',()=>{keys.reset();fetch('/api/stop',{method:'POST',headers:{'Content-Type':'application/json','X-Control-Token':csrf},body:'{}',keepalive:true}).catch(()=>{});});
 $('download').addEventListener('click',()=>{const blob=new Blob([JSON.stringify(latest,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='parakopter-test.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
 setInterval(()=>applyKeys(true),100);
-(async()=>{try{await refreshPorts();await poll();message(latest?.connected?'Połączono. Zaznacz „Włącz sterowanie”, potem przytrzymaj Spację.':'Wybierz port USB ESP32 i kliknij Połącz.');}catch(e){message(e.message,true);}setInterval(poll,250);})();
+(async()=>{try{await loadConfig();await poll();if(latest?.connected)message('Połączono. Zaznacz „Włącz sterowanie”, potem przytrzymaj Spację.');else message(latest?.error||'Podłącz ESP32 przez USB i kliknij Połącz.',!!latest?.error);}catch(e){message(e.message,true);}setInterval(poll,250);})();

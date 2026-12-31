@@ -1,9 +1,13 @@
+import errno
 import importlib.util
+import json
+import queue
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -13,35 +17,61 @@ panel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(panel)
 
 
-class FakeSerial:
+def status(mode="idle", event="status", **changes):
+    return {
+        "event": event,
+        "ok": True,
+        "firmware": panel.FIRMWARE,
+        "protocol": 1,
+        "pwm_ready": True,
+        "mode": mode,
+        "best": 10,
+        **changes,
+    }
+
+
+class FakeDevice:
+    """Stands in for /dev/helykopter. Reading waits for data, like in the driver."""
+
     def __init__(self):
         self.commands = []
-        self.in_waiting = 0
+        self.incoming = queue.Queue()
+        self.error = None
 
     def write(self, value):
+        if self.error:
+            raise OSError(self.error, "fake error")
         self.commands.append(value.decode().strip())
 
     def read(self, size):
-        return b""
+        data = self.incoming.get()
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+    def send(self, event):
+        self.incoming.put(json.dumps(event).encode() + b"\n")
 
     def close(self):
-        pass
+        self.incoming.put(ValueError("closed"))
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + 2
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        time.sleep(0.005)
 
 
 class PanelTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.bridge = panel.Bridge(Path(self.temp.name))
-        self.fake = FakeSerial()
+        self.fake = FakeDevice()
         with self.bridge.lock:
             self.bridge.device = self.fake
-            self.bridge.state = {
-                "firmware": panel.FIRMWARE,
-                "protocol": 1,
-                "pwm_ready": True,
-                "mode": "idle",
-                "best": 10,
-            }
+            self.bridge.state = status()
             self.bridge.last_seen = time.monotonic()
 
     def tearDown(self):
@@ -97,7 +127,7 @@ class PanelTest(unittest.TestCase):
     def test_full_throttle(self):
         session = self.arm()
         self.control(session, throttle=127)
-        self.assertEqual(self.fake.commands[-1], f"SET {session} 1 127 63 63 81 1")
+        self.assertEqual(self.fake.commands[-1], "SET 127 63 63 81 1")
 
     def test_other_tab_cannot_control(self):
         session = self.arm()
@@ -109,7 +139,7 @@ class PanelTest(unittest.TestCase):
         self.arm()
         with self.bridge.lock:
             self.bridge.last_control -= 1
-        time.sleep(0.06)
+        wait_for(lambda: self.fake.commands)
         self.assertEqual(self.fake.commands[-1], "STOP")
         self.assertEqual(self.bridge.session, 0)
 
@@ -125,14 +155,115 @@ class PanelTest(unittest.TestCase):
             raise OSError("usb gone")
 
         self.fake.write = broken_write
-        with self.bridge.lock:
-            self.bridge.port = "/dev/ttyUSB0"
         with self.assertRaises(ValueError):
             self.bridge.disconnect()
         self.assertIsNone(self.bridge.device)
-        self.assertIsNone(self.bridge.port)
         self.assertEqual(self.bridge.state, {})
         self.assertEqual(self.bridge.session, 0)
+
+    def connect(self):
+        """Connects a new fake device through the same code as the real one."""
+        device = FakeDevice()
+        device.send(status())
+        with mock.patch.object(panel, "open_device", return_value=device):
+            self.assertTrue(self.bridge.connect()["connected"])
+        return device
+
+    def refuse(self, session, error, **changes):
+        self.fake.error = error
+        original = self.bridge.stop
+
+        def stop():
+            self.fake.error = None  # The driver never refuses STOP.
+            original()
+
+        with mock.patch.object(self.bridge, "stop", stop):
+            with self.assertRaises(ValueError) as raised:
+                self.control(session, **changes)
+        return str(raised.exception)
+
+    def test_arm_sends_nothing(self):
+        self.arm()
+        self.assertEqual(self.fake.commands, [])
+
+    def test_ir_test(self):
+        self.bridge.action("test", {"helicopter_off": True})
+        self.assertEqual(self.fake.commands, ["TEST"])
+        with self.assertRaises(ValueError):
+            self.arm()
+
+    def test_connect_sends_only_stop(self):
+        device = self.connect()
+        self.assertEqual(device.commands, ["STOP"])
+
+    def test_open_errors_are_explained(self):
+        for code, message in panel.OPEN_ERRORS.items():
+            broken = mock.Mock()
+            broken.open.side_effect = OSError(code, "fake error")
+            with mock.patch.object(panel, "DEVICE", broken):
+                with self.assertRaises(ValueError) as raised:
+                    self.bridge.connect()
+            self.assertEqual(str(raised.exception), message)
+            self.assertFalse(self.bridge.snapshot()["connected"])
+
+    def test_lost_board_ends_connection(self):
+        device = self.connect()
+        self.arm()
+        device.incoming.put(OSError(errno.ENODEV, "No such device"))
+        wait_for(lambda: self.bridge.device is None)
+        self.assertEqual(self.bridge.session, 0)
+        self.assertFalse(self.bridge.snapshot()["connected"])
+        self.connect()
+
+    def test_broken_lines_are_skipped(self):
+        device = self.connect()
+        device.incoming.put(b"\0\0\0secutive\":0}\n{\"event\":\"sta")
+        device.incoming.put(b"tus\"}\n[1]\n")
+        device.send(status(best=3))
+        wait_for(lambda: self.bridge.state.get("best") == 3)
+
+    def test_refused_command_stops_but_stays_connected(self):
+        for code, message in panel.REFUSALS.items():
+            with self.bridge.lock:
+                self.bridge.ready_at = 0
+            self.assertEqual(self.refuse(self.arm(), code), message)
+            self.assertEqual(self.fake.commands[-1], "STOP")
+            self.assertEqual(self.bridge.session, 0)
+            self.assertTrue(self.bridge.snapshot()["connected"])
+
+    def test_no_restart_before_driver_is_ready(self):
+        self.control(self.arm())
+        self.bridge.stop()
+        self.assertEqual(self.bridge.snapshot()["device"]["mode"], "stopping")
+        with self.assertRaises(ValueError):
+            self.arm()
+        with self.bridge.lock:
+            self.bridge.ready_at -= panel.STOP_REST
+        self.assertEqual(self.bridge.snapshot()["device"]["mode"], "idle")
+        self.arm()
+
+    def test_stop_without_control_needs_no_rest(self):
+        self.arm()
+        self.bridge.stop()
+        self.arm()
+
+    def test_session_ends_with_the_esp32(self):
+        for ending in (
+            status("stopping", reason="watchdog"),
+            status("idle", event="ready", reason="boot"),
+            status("idle", event="ack", ok=False),
+        ):
+            with self.bridge.lock:
+                self.bridge.ready_at = 0
+                self.control(self.arm())
+                self.bridge.handle_event(status("idle"))  # Sent before our SET.
+                self.assertNotEqual(self.bridge.session, 0)
+                self.bridge.handle_event(status("control"))
+                self.assertNotEqual(self.bridge.session, 0)
+                self.bridge.handle_event(ending)
+                self.assertEqual(self.bridge.session, 0)
+                self.assertEqual(self.fake.commands[-1], "STOP")
+                self.bridge.state = status()
 
     def test_foreign_origin_rejected(self):
         server = panel.ThreadingHTTPServer(

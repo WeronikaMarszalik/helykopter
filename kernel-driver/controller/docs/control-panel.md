@@ -1,25 +1,29 @@
 # Sterowanie S107 z klawiatury
 
-Stan: 2026-11-03. Firmware `parakopter-tx-2`, protokół USB-UART 1.
-Zakres gazu: **0–127**. Panel korzysta na razie z portu szeregowego;
-sterownik `/dev/helykopter` powstaje w `kernel-driver/`.
+Stan: 2026-12-30. Firmware `parakopter-tx-2`, protokół USB-UART 1.
+Zakres gazu: **0–127**. Panel steruje przez urządzenie
+`/dev/helykopter`, które tworzy sterownik jądra z katalogu `kernel-driver/`.
 
 Polecenia uruchamiaj w katalogu `kernel-driver/controller/`.
 
 ## Uruchomienie
 
-Jednorazowo zainstaluj pyserial i dodaj się do grupy z dostępem do portu,
-a potem zaloguj się ponownie:
+Jednorazowo skompiluj i zainstaluj sterownik w katalogu `kernel-driver/`
+oraz dodaj się do grupy z dostępem do urządzenia, a potem zaloguj się ponownie.
 
 ```bash
-sudo apt install python3-serial
+make
+sudo make install
 sudo usermod -aG dialout $USER
 ```
 
-1. Podłącz ESP32 przez USB. Zamknij Monitor portu szeregowego Arduino.
+Sterownik ładuje się sam po podłączeniu ESP32. Po aktualizacji jądra trzeba
+ponownie wykonać `make` i `sudo make install`.
+
+1. Podłącz ESP32 (płytkę ESP32-D0WD-V3 z CP2102) przez USB.
 2. Uruchom `python3 tools/control_panel.py` i otwórz **http://127.0.0.1:8765/**.
-3. Wybierz port płytki (ESP32-D0WD-V3 z CP2102), np. **/dev/ttyUSB0**, i kliknij
-   **Połącz**. Status „Gotowy · gaz 0” pochodzi z ESP32.
+3. Panel łączy się z płytką przy uruchomieniu. Jeżeli podłączono ją później,
+   kliknij **Połącz**. Status „Gotowy · gaz 0” pochodzi z ESP32.
 4. Wyłącz fabryczny pilot, skieruj diody na helikopter. Zaznacz
    **Włącz sterowanie** i przytrzymaj **Spację**.
 5. Trzymając Spację, zwiększaj gaz klawiszem **W** i steruj strzałkami.
@@ -64,12 +68,16 @@ nie rozpoczynają sterowania; Esc zawsze uruchamia STOP.
   Esc, STOP, wyłączenie sterowania, utrata fokusu okna lub ukrycie karty
   zeruje gaz i kończy sesję. Powrót do okna nie wznawia nadawania.
 - SET jest wysyłany co około 120 ms. Serwer nie odtwarza starych poleceń.
-  Timeout serwera to około 400 ms, niezależny timeout ESP32 to 500 ms.
-  ARM bez SET niczego nie nadaje i wygasa po 1 s.
+  Serwer wysyła STOP po około 380 ms bez polecenia z przeglądarki, sterownik
+  wymaga nowej sesji po 400 ms bez SET, a ESP32 zatrzymuje się samo po 500 ms.
+- Sterownik wysyła STOP także wtedy, gdy panel zakończy działanie z powodu awarii.
+- Każda sesja musi zacząć się od gazu 0, czego pilnuje sterownik. Po zatrzymaniu
+  nową sesję można rozpocząć po 1 s.
 - STOP unieważnia sesję; spóźniony lub powtórzony SET nie przywraca jej.
   Po aktywnym sterowaniu ESP32 wysyła 3 ramki z gazem 0 na ostatnim kanale,
   następnie wyłącza nadajnik.
-- Przełączenie kanału w trakcie sesji jest odrzucane także przez firmware.
+- Przełączenie kanału w trakcie sesji jest odrzucane także przez
+  sterownik i firmware.
 - STOP jest poleceniem IR: helikopter musi odbierać nadajnik. Odłączenie
   zasilania USB uniemożliwia wysłanie STOP. Przed lotem trzeba sprawdzić
   kierunki i reakcję modelu na STOP oraz zanik IR bez łopat. Testy programu
@@ -99,7 +107,7 @@ Mostek diagnostyczny c20–c22 musi być usunięty przed sterowaniem.
 
 ## Architektura i protokół
 
-`ui/ → HTTP 127.0.0.1 → tools/control_panel.py → USB-UART 115200 → ESP32 → GPIO4 → IR`.
+`ui/ → HTTP 127.0.0.1 → tools/control_panel.py → /dev/helykopter → USB-UART 115200 → ESP32 → GPIO4 → IR`.
 Opcjonalny odbiornik: VS1838B → GPIO14. LED na płytce: GPIO2.
 
 Nośna sprzętowa LEDC: 38 kHz, około 33% wypełnienia.
@@ -108,7 +116,27 @@ zdemodulowanych; dokładna nośna pilota nie została zmierzona.
 Nowe ramki: nagłówek 2096/1968 µs, mark 354 µs, space 248/662 µs,
 32 bity MSB first, stop mark 354 µs. TEST używa oryginalnych czasów wzorca.
 
-Komendy ASCII zakończone LF; odpowiedzi JSON Lines:
+Panel zapisuje do `/dev/helykopter` jedno polecenie na raz i odczytuje z niego
+odpowiedzi ESP32 w formacie JSON Lines.
+
+```text
+SET <gaz:0..127> <skręt:0..127> <pochylenie:0..127> [<trymer:0..127> <kanał:0..1>]
+STOP
+TEST
+```
+
+Bez trymera i kanału sterownik przyjmuje wartości 81 i 1. Nieprzyjęte polecenie
+kończy się błędem zapisu.
+
+| Błąd | Znaczenie |
+|---|---|
+| `EPERM` | Sesja nie zaczyna się od gazu 0 lub kanał zmieniono w trakcie sesji |
+| `EBUSY` | Poprzednia sesja lub test IR jeszcze się kończy |
+| `ENODEV` | ESP32 nie jest podłączone |
+| `EINVAL`, `ERANGE` | Nieznane polecenie lub wartość spoza zakresu |
+
+Sesję z ESP32 prowadzi sterownik, który dodaje polecenie ARM, numer sesji
+i rosnący numer polecenia. Do ESP32 trafiają poniższe polecenia ASCII zakończone LF.
 
 ```text
 STATUS
@@ -119,7 +147,7 @@ STOP
 ```
 
 Backend wymaga firmware `parakopter-tx-2`, protokołu 1, gotowego PWM
-i świeżej telemetrii. Dla ARM wymaga `controls_enabled: true` i identyfikatora
+i świeżej telemetrii. Dla `/api/arm` wymaga `controls_enabled: true` i identyfikatora
 właściciela sesji. Host/Origin ograniczono do 127.0.0.1; żądania POST wymagają
 losowego tokenu. Nie publikować serwera w sieci.
 
@@ -127,10 +155,10 @@ losowego tokenu. Nie publikować serwera w sieci.
 
 - `test/controller_native.cpp`: kodowanie ramek, zakresy, watchdog, STOP,
   blokada kanału, duplikaty i przepełnienie zegara.
-- `test/test_control_panel.py`: serwer z atrapą portu szeregowego.
+- `test/test_control_panel.py`: serwer z atrapą sterownika.
 - `test/keyboard.cjs`: klawiatura i `ui/app.js` z atrapą DOM i serwera.
 
-Testy nie łączą się z urządzeniem. Nie wykonano próby z włączonymi silnikami.
+Testy nie łączą się z urządzeniem.
 Firmware kompiluje się z pakietem Arduino ESP32 3.3.11.
 
 ```bash
@@ -142,6 +170,9 @@ g++ -std=c++17 -Wall -Wextra -Werror test/controller_native.cpp -o .local/contro
 bash tools/build-firmware.sh
 ```
 
-Do wgrania zamknij port używany przez panel i uruchom
+Wgrywanie wymaga portu szeregowego, który udostępnia sterownik `cp210x`.
+Zamknij panel, w katalogu `kernel-driver/` przełącz płytkę na `cp210x`
+poleceniem `sudo make serial`, a potem uruchom
 `bash tools/build-firmware.sh --upload --port /dev/ttyUSB0`.
+Po wgraniu wróć do własnego sterownika poleceniem `sudo make driver`.
 Skrypt wymaga `arduino-cli` z pakietem `esp32:esp32`.

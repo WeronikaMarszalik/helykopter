@@ -147,13 +147,12 @@ class Panel {
 
   async fetch(url, options) {
     if (url === '/api/config') {
-      const ports = [{ port: 'COM_FAKE', usb: true, name: 'fake' }];
-      return jsonResponse({ token: 'fake', ports });
+      return jsonResponse({ token: 'fake' });
     }
     if (url === '/api/state') {
       return jsonResponse({
         connected: this.connected,
-        port: 'COM_FAKE',
+        path: '/dev/fake',
         device: { mode: this.mode, throttle: 0, reason: 'boot' },
         events: [],
       });
